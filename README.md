@@ -103,6 +103,19 @@ The devices must be reachable through tnctl (WireGuard or the SSH tunnel). Test 
 a VM first.
 
 
+## ClickHouse system log cleanup
+`playbooks/clickhouse-log-cleanup.yml` drops the renamed copies of ClickHouse's own system log tables
+(`system.<name>_log_N`) in every ClickHouse Deployment (`app=clickhouse`) on the devices. ClickHouse renames a
+system log table and starts a new one whenever its engine definition changes (a new TTL in clickhouse-helm, a
+ClickHouse upgrade); the copies keep their old TTL, take disk and their merges take memory. Only `system` tables
+named `*_log_<digits>` are dropped, never application data. Devices without k3s or ClickHouse are skipped.
+
+```bash
+tnctl ansible-playbook playbooks/clickhouse-log-cleanup.yml --check          # list the copies and their size
+tnctl ansible-playbook playbooks/clickhouse-log-cleanup.yml                  # drop them on every device
+tnctl ansible-playbook playbooks/clickhouse-log-cleanup.yml --limit <device>
+```
+
 ## Re-bootstrap a device
 `playbooks/rebootstrap-device.yml` re-runs the Teknoir bootstrap on a device that already runs Teknoir, with the
 script that `tnctl bootstrap <device> --skip-upload` generates from the platform. It brings the platform user,
