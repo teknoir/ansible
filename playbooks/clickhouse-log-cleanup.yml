@@ -1,0 +1,87 @@
+---
+# ClickHouse system log cleanup: drop the renamed copies of ClickHouse's own system log tables.
+#
+# When the engine definition of a system log table changes (a new TTL in the chart, a ClickHouse
+# upgrade), ClickHouse renames the old table to <name>_N (system.query_log_0, system.metric_log_8, ...)
+# and creates a new one. The copies keep their old TTL and are never written again, but they take disk
+# and their background merges take memory. On vision-station-01, 48 copies held 5.1 GiB (2026-11-30).
+#
+# Only tables in the `system` database whose name ends in _log_<digits> are dropped: ClickHouse's own
+# diagnostics, never application data. The live system log tables are not touched.
+#
+# It runs `k3s kubectl exec` into every Deployment labelled app=clickhouse on the device, so it needs
+# sudo there. Devices without k3s or without ClickHouse are skipped.
+#
+#   # Only list the copies and their size (nothing is dropped):
+#   tnctl ansible-playbook playbooks/clickhouse-log-cleanup.yml --check
+#
+#   # Drop them, on every device of the teamspace or on one:
+#   tnctl ansible-playbook playbooks/clickhouse-log-cleanup.yml
+#   tnctl ansible-playbook playbooks/clickhouse-log-cleanup.yml --limit rtx2000-ada-128gb-se
+#
+# Variables
+#   clickhouse_selector  default app=clickhouse; label selector of the ClickHouse Deployments
+#   kubectl_cmd          default "k3s kubectl"
+
+- name: Drop renamed ClickHouse system log tables
+  hosts: all
+  gather_facts: false
+  become: true
+  vars:
+    clickhouse_selector: app=clickhouse
+    kubectl_cmd: k3s kubectl
+    copy_filter: "database = 'system' AND match(name, '^[a-z_]+_log_[0-9]+$')"
+    list_query: >-
+      SELECT t.name AS name, formatReadableSize(sum(p.bytes_on_disk)) AS size FROM system.tables AS t
+      LEFT JOIN system.parts AS p ON p.database = t.database AND p.table = t.name AND p.active
+      WHERE t.database = 'system' AND match(t.name, '^[a-z_]+_log_[0-9]+$')
+      GROUP BY t.name ORDER BY t.name FORMAT JSONEachRow
+  tasks:
+    - name: Find ClickHouse Deployments
+      ansible.builtin.shell: |
+        command -v k3s >/dev/null || exit 0
+        {{ kubectl_cmd }} get deploy -A -l {{ clickhouse_selector | quote }} \
+          -o jsonpath='{range .items[?(@.status.readyReplicas>0)]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}'
+      register: ch_deploys
+      changed_when: false
+      check_mode: false
+
+    - name: List the renamed copies
+      ansible.builtin.command:
+        argv: >-
+          {{ kubectl_cmd.split() + ['-n', item.split('/')[0], 'exec', 'deploy/' + item.split('/')[1], '--',
+             'clickhouse-client', '-q',
+             list_query] }}
+      loop: "{{ ch_deploys.stdout_lines }}"
+      register: ch_copies
+      changed_when: false
+      check_mode: false
+
+    - name: Show the copies
+      ansible.builtin.debug:
+        msg: "{{ item.item }}: {{ item.stdout_lines | length }} copies {{ item.stdout_lines | map('from_json') | list }}"
+      loop: "{{ ch_copies.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Drop the copies
+      ansible.builtin.command:
+        argv: >-
+          {{ kubectl_cmd.split() + ['-n', item.0.item.split('/')[0], 'exec', 'deploy/' + item.0.item.split('/')[1], '--',
+             'clickhouse-client', '-q', 'DROP TABLE IF EXISTS system.`' ~ (item.1 | from_json).name ~ '` SYNC'] }}
+      loop: "{{ ch_copies.results | subelements('stdout_lines') }}"
+      loop_control:
+        label: "{{ item.0.item }} system.{{ (item.1 | from_json).name }}"
+      changed_when: true
+      when: (item.1 | from_json).name is match('^[a-z_]+_log_[0-9]+$')
+
+    - name: Check that no copies are left
+      ansible.builtin.command:
+        argv: >-
+          {{ kubectl_cmd.split() + ['-n', item.split('/')[0], 'exec', 'deploy/' + item.split('/')[1], '--',
+             'clickhouse-client', '-q', 'SELECT count() FROM system.tables WHERE ' ~ copy_filter] }}
+      loop: "{{ ch_deploys.stdout_lines }}"
+      register: ch_left
+      changed_when: false
+      failed_when: ch_left.rc != 0 or (not ansible_check_mode and ch_left.stdout | trim != '0')
+      check_mode: false
